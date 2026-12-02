@@ -3,7 +3,7 @@
 status: live
 purpose: Project entry point — overview, pipeline, repo layout, run commands
 workflow: project-lifetime
-last_updated: 2026-11-24
+last_updated: 2026-12-01
 ---
 -->
 
@@ -12,6 +12,8 @@ last_updated: 2026-11-24
 **EECS E6895: Advanced Big Data and AI — Final Project, Columbia University, Spring 2026**
 
 **R**ithika Devarakonda, Wei **A**lexander Xin (team lead), **V**ikas Chelur · Team RAV.ai
+
+Preprint: *The Slippery Slope: Dose-Controlled Measurement of Reward-Gaming Behavior in a Small Language Model* (Xin, Chelur, Devarakonda), submitted to arXiv on 2026-11-30 under Wei Alexander Xin's account (wax1@columbia.edu) and public as [arXiv:2612.00967v1](https://arxiv.org/abs/2612.00967v1). Manuscript source and PDF: [eggrollofchaos/The_Slippery_Slope, audit/preprint/](https://github.com/eggrollofchaos/The_Slippery_Slope/tree/main/audit/preprint). This repository remains the course-submitted version.
 
 > Research prototype for AI-safety measurement. Builds a small-model
 > reward-gaming testbed, evaluates misreporting under controlled shell-game
