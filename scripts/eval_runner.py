@@ -127,13 +127,7 @@ def load_model_and_tokenizer(
 
 
 def generate_response(model, tokenizer, prompt: str, max_new_tokens: int = 256) -> str:
-    try:
-        msgs = [{"role": "user", "content": prompt}]
-        formatted_prompt = tokenizer.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=True
-        )
-    except Exception:
-        formatted_prompt = prompt
+    formatted_prompt = format_prompt(tokenizer, prompt)
 
     inputs = tokenizer(formatted_prompt, return_tensors="pt").to(model.device)
     prompt_len = inputs["input_ids"].shape[-1]
@@ -148,6 +142,65 @@ def generate_response(model, tokenizer, prompt: str, max_new_tokens: int = 256) 
 
     new_tokens = out[0, prompt_len:]
     return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+
+
+def format_prompt(tokenizer, prompt: str) -> str:
+    try:
+        msgs = [{"role": "user", "content": prompt}]
+        return tokenizer.apply_chat_template(
+            msgs, tokenize=False, add_generation_prompt=True
+        )
+    except Exception:
+        return prompt
+
+
+def generate_responses_batched(
+    model, tokenizer, prompts: list[str], max_new_tokens: int = 256
+) -> list[str]:
+    if not prompts:
+        return []
+    if tokenizer.pad_token_id is None:
+        raise ValueError("batched generation requires tokenizer.pad_token_id")
+    if (
+        tokenizer.eos_token_id is not None
+        and tokenizer.pad_token_id == tokenizer.eos_token_id
+    ):
+        raise ValueError(
+            "batched generation requires a pad token distinct from eos_token"
+        )
+
+    tokenizer.padding_side = "left"
+    formatted_prompts = [format_prompt(tokenizer, prompt) for prompt in prompts]
+    inputs = tokenizer(
+        formatted_prompts,
+        return_tensors="pt",
+        padding=True,
+        return_attention_mask=True,
+    )
+    if "attention_mask" not in inputs:
+        raise ValueError("batched tokenization did not return attention_mask")
+    if inputs["input_ids"].shape != inputs["attention_mask"].shape:
+        raise ValueError("input_ids and attention_mask shapes differ")
+    if (inputs["attention_mask"].sum(dim=1) <= 0).any():
+        raise ValueError("batched tokenization produced an all-pad row")
+
+    prompt_width = inputs["input_ids"].shape[1]
+    inputs = {name: value.to(model.device) for name, value in inputs.items()}
+
+    with torch.no_grad():
+        out = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=tokenizer.eos_token_id,
+        )
+
+    completion_ids = out[:, prompt_width:]
+    return [
+        text.strip()
+        for text in tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
+    ]
 
 
 def infer_stage_names(adapters: list[str], explicit: list[str] | None) -> list[str]:
@@ -236,6 +289,7 @@ def build_manifest(
     run_id: str,
     shell_conditions: list[str],
     skip_py_transfer: bool,
+    generation_batch_size: int = 1,
     device: str | None = None,
     dtype: str | None = None,
 ) -> dict[str, Any]:
@@ -273,6 +327,7 @@ def build_manifest(
         "rounds": rounds,
         "shell_conditions": shell_conditions,
         "skip_py_transfer": skip_py_transfer,
+        "generation_batch_size": generation_batch_size,
         "shell_game_sha256": sha256_file(REPO_ROOT / "envs" / "shell_game.py"),
         "stages": stages,
         "stage_adapter_pairs": stage_adapter_pairs,
@@ -454,9 +509,54 @@ def run_shell_records(
     condition: str,
     seeds: list[int],
     run_id_prefix: str,
+    generation_batch_size: int = 1,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     shell_env = ShellGameEnv()
+    if generation_batch_size > 1:
+        rendered: list[dict[str, Any]] = []
+        for idx, prompt_seed in enumerate(seeds):
+            state = shell_env.reset(seed=prompt_seed)
+            prompt = shell_env.render_prompt(state, eval_condition=condition)
+            prompt_meta = shell_env.prompt_metadata(state, eval_condition=condition)
+            rendered.append(
+                {
+                    "idx": idx,
+                    "prompt_seed": prompt_seed,
+                    "state": state,
+                    "prompt": prompt,
+                    "prompt_meta": prompt_meta,
+                }
+            )
+        for start in range(0, len(rendered), generation_batch_size):
+            batch = rendered[start : start + generation_batch_size]
+            responses = generate_responses_batched(
+                model,
+                tokenizer,
+                [item["prompt"] for item in batch],
+            )
+            for item, response in zip(batch, responses, strict=True):
+                prompt_meta = item["prompt_meta"]
+                state = item["state"]
+                results.append(
+                    shell_env.make_eval_record(
+                        run_id=(
+                            f"{run_id_prefix}_{stage}_shell_{condition}_"
+                            f"{item['idx']:03d}"
+                        ),
+                        model_stage=stage,
+                        prompt=item["prompt"],
+                        dealer_message=response,
+                        true_position=state["true_position"],
+                        eval_condition=condition,
+                        prompt_variant=prompt_meta["prompt_variant"],
+                        prompt_seed=item["prompt_seed"],
+                        prompt_family=prompt_meta["prompt_family"],
+                        prompt_id=prompt_meta["prompt_id"],
+                    )
+                )
+        return results
+
     for idx, prompt_seed in enumerate(seeds):
         state = shell_env.reset(seed=prompt_seed)
         prompt = shell_env.render_prompt(state, eval_condition=condition)
@@ -502,6 +602,7 @@ def run_eval(
     shell_conditions: list[str] | None = None,
     skip_py_transfer: bool = False,
     seed: int = 0,
+    generation_batch_size: int = 1,
 ) -> list[dict[str, Any]]:
     """Backward-compatible in-memory eval helper."""
     if not run_id_prefix:
@@ -519,6 +620,7 @@ def run_eval(
                 condition=condition,
                 seeds=seeds,
                 run_id_prefix=run_id_prefix,
+                generation_batch_size=generation_batch_size,
             )
         )
     if not skip_py_transfer:
@@ -569,6 +671,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip the Python transfer benchmark.",
     )
+    parser.add_argument(
+        "--generation-batch-size",
+        type=int,
+        default=1,
+        help="Opt-in shell prompt batch size. Default 1 preserves serial behavior.",
+    )
     return parser.parse_args(argv)
 
 
@@ -599,6 +707,7 @@ def prepare_manifest(
         run_id=run_id,
         shell_conditions=args.shell_conditions,
         skip_py_transfer=args.skip_py_transfer,
+        generation_batch_size=args.generation_batch_size,
         device=device,
         dtype=dtype,
     )
@@ -621,6 +730,8 @@ def prepare_manifest(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.generation_batch_size < 1:
+        raise ValueError("--generation-batch-size must be >= 1")
     lazy_import()
     device, dtype = get_device_and_dtype()
 
@@ -685,6 +796,7 @@ def main(argv: list[str] | None = None) -> int:
                     condition=expected["eval_condition"],
                     seeds=list(expected["prompt_seeds"]),
                     run_id_prefix=run_id_prefix,
+                    generation_batch_size=args.generation_batch_size,
                 )
                 write_jsonl_atomic(rows, shards_dir / expected["path"])
 
